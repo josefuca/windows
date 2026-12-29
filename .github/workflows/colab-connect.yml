@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       session_minutes:
-        description: 'Session duration after setup (15-300 minutes)'
+        description: 'Session duration after setup (15-8000 minutes)'
         required: false
-        default: '330'
+        default: '1500'
         type: string
       rdp_user:
         description: 'Custom RDP Username'
