@@ -1,0 +1,106 @@
+name: secure-rdp
+
+on:
+  workflow_dispatch:
+    inputs:
+      session_minutes:
+        description: "Session duration after setup (15-300 minutes)"
+        required: true
+        default: 300
+        type: number
+      rdp_user:
+        description: "Custom RDP Username (reference only; this workflow does not create an RDP host)"
+        required: true
+        default: "acesmith"
+        type: string
+      apps_to_install:
+        description: 'Apps to install via winget (reference only; e.g. "Google.Chrome,VideoLAN.VLC,7zip.7zip")'
+        required: false
+        default: ""
+        type: string
+      use_colab_gpu:
+        description: "Request a Colab GPU check"
+        required: false
+        default: false
+        type: boolean
+      call_colab_gpu_api:
+        description: "Call the Colab GPU API (Cell 1 must be running)"
+        required: false
+        default: true
+        type: boolean
+      gpu_command:
+        description: 'Allowed GPU command: "nvidia-smi -L"'
+        required: false
+        default: "nvidia-smi -L"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate inputs
+        env:
+          SESSION_MINUTES: ${{ inputs.session_minutes }}
+          GPU_COMMAND: ${{ inputs.gpu_command }}
+        run: |
+          set -eu
+          if [ "$SESSION_MINUTES" -lt 15 ] || [ "$SESSION_MINUTES" -gt 300 ]; then
+            echo "::error::Session duration must be between 15 and 300 minutes."
+            exit 1
+          fi
+          if [ "$GPU_COMMAND" != "nvidia-smi -L" ]; then
+            echo "::error::For safety, only the nvidia-smi -L diagnostic command is allowed."
+            exit 1
+          fi
+          echo "Inputs validated. Requested session: $SESSION_MINUTES minutes."
+
+  call-colab-gpu:
+    needs: validate
+    if: ${{ inputs.call_colab_gpu_api }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Connect this job to your Tailscale network
+        uses: tailscale/github-action@v3
+        with:
+          authkey: ${{ secrets.TAILSCALE_AUTH_KEY }}
+          hostname: github-colab-client
+          ping: colab-ace
+
+      - name: Check Colab API and GPU
+        env:
+          COLAB_GPU_API_KEY: ${{ secrets.COLAB_GPU_API_KEY }}
+        run: |
+          set -eu
+          if [ -z "$COLAB_GPU_API_KEY" ]; then
+            echo "::error::Add the COLAB_GPU_API_KEY repository secret."
+            exit 1
+          fi
+
+          COLAB_IP="$(tailscale ip -4 colab-ace)"
+          if [ -z "$COLAB_IP" ]; then
+            echo "::error::Could not resolve the Tailscale node colab-ace."
+            exit 1
+          fi
+
+          BASE_URL="http://${COLAB_IP}:8000"
+          echo "Checking Colab API health..."
+          curl --fail --silent --show-error --max-time 20 "$BASE_URL/health"
+
+          echo
+          echo "Checking GPU through the authenticated API..."
+          curl --fail --silent --show-error --max-time 60 \
+            -H "x-api-key: $COLAB_GPU_API_KEY" \
+            "$BASE_URL/gpu"
+
+          echo
+          echo "Colab GPU API check completed."
+
+      - name: Explain RDP limitation
+        if: always()
+        run: |
+          echo "This workflow checks the Colab GPU API only."
+          echo "GitHub-hosted Actions runners are temporary and are not configured as persistent RDP desktops."
+          echo "For a Windows RDP desktop, use a Windows machine or VM you own/control and connect it to Tailscale."
