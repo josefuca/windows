@@ -9,27 +9,27 @@ on:
         default: 300
         type: number
       rdp_user:
-        description: "Custom RDP Username (reference only; this workflow does not create an RDP host)"
+        description: "Custom RDP username"
         required: true
         default: "acesmith"
         type: string
       apps_to_install:
-        description: 'Apps to install via winget (reference only; e.g. "Google.Chrome,VideoLAN.VLC,7zip.7zip")'
+        description: 'Apps to install via winget (comma-separated IDs, e.g. "Google.Chrome,VideoLAN.VLC,7zip.7zip")'
         required: false
-        default: ""
+        default: "Google.Chrome,VideoLAN.VLC,7zip.7zip"
         type: string
       use_colab_gpu:
-        description: "Request a Colab GPU check"
+        description: "Run self-hosted Colab GPU job (requires a separately registered GPU runner)"
         required: false
         default: false
         type: boolean
       call_colab_gpu_api:
-        description: "Call the Colab GPU API (Cell 1 must be running)"
+        description: "Call the Colab GPU API from this Windows machine (Cell 1 must be running)"
         required: false
         default: true
         type: boolean
       gpu_command:
-        description: 'Allowed GPU command: "nvidia-smi -L"'
+        description: 'Diagnostic command to run on Colab T4'
         required: false
         default: "nvidia-smi -L"
         type: string
@@ -38,69 +38,101 @@ permissions:
   contents: read
 
 jobs:
-  validate:
-    runs-on: ubuntu-latest
+  secure-rdp:
+    # This must be a Windows machine/VM that you own or are authorized to administer,
+    # registered in this repository as a self-hosted GitHub Actions runner.
+    runs-on: [self-hosted, windows, x64]
+    timeout-minutes: 360
+
     steps:
-      - name: Validate inputs
+      - name: Validate inputs and required secrets
+        shell: pwsh
         env:
           SESSION_MINUTES: ${{ inputs.session_minutes }}
+          RDP_USER: ${{ inputs.rdp_user }}
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+          TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
           GPU_COMMAND: ${{ inputs.gpu_command }}
         run: |
-          set -eu
-          if [ "$SESSION_MINUTES" -lt 15 ] || [ "$SESSION_MINUTES" -gt 300 ]; then
-            echo "::error::Session duration must be between 15 and 300 minutes."
-            exit 1
-          fi
-          if [ "$GPU_COMMAND" != "nvidia-smi -L" ]; then
-            echo "::error::For safety, only the nvidia-smi -L diagnostic command is allowed."
-            exit 1
-          fi
-          echo "Inputs validated. Requested session: $SESSION_MINUTES minutes."
+          $minutes = [int]$env:SESSION_MINUTES
+          if ($minutes -lt 15 -or $minutes -gt 300) { throw "Session duration must be between 15 and 300 minutes." }
+          if ([string]::IsNullOrWhiteSpace($env:RDP_USER) -or $env:RDP_USER -notmatch '^[a-zA-Z0-9_.-]{1,20}$') { throw "Invalid RDP username." }
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) { throw "Add the RDP_PASSWORD repository secret." }
+          if ([string]::IsNullOrWhiteSpace($env:TAILSCALE_AUTH_KEY)) { throw "Add the TAILSCALE_AUTH_KEY repository secret." }
+          if ($env:GPU_COMMAND -ne "nvidia-smi -L") { throw "Only nvidia-smi -L is enabled." }
+          Write-Host "Inputs validated."
 
-  call-colab-gpu:
-    needs: validate
-    if: ${{ inputs.call_colab_gpu_api }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Connect this job to your Tailscale network
+      - name: Install Tailscale and join private network
         uses: tailscale/github-action@v3
         with:
           authkey: ${{ secrets.TAILSCALE_AUTH_KEY }}
-          hostname: github-colab-client
-          ping: colab-ace
+          hostname: windows-cloud
+          tags: tag:github-actions
 
-      - name: Check Colab API and GPU
+      - name: Enable Remote Desktop and create local user
+        shell: pwsh
+        env:
+          RDP_USER: ${{ inputs.rdp_user }}
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          $securePassword = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
+          $existing = Get-LocalUser -Name $env:RDP_USER -ErrorAction SilentlyContinue
+          if ($existing) {
+            Set-LocalUser -Name $env:RDP_USER -Password $securePassword
+          } else {
+            New-LocalUser -Name $env:RDP_USER -Password $securePassword -FullName "Remote Desktop User" -Description "User created for authorized remote access"
+          }
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member $env:RDP_USER -ErrorAction SilentlyContinue
+          Set-ItemProperty -Path "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server" -Name fDenyTSConnections -Value 0
+          Set-ItemProperty -Path "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\WinStations\\RDP-Tcp" -Name UserAuthentication -Value 1
+          Get-NetFirewallRule -DisplayGroup "Remote Desktop" -ErrorAction SilentlyContinue | Disable-NetFirewallRule
+          Get-NetFirewallRule -DisplayName "RDP over Tailscale only" -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+          New-NetFirewallRule -DisplayName "RDP over Tailscale only" -Direction Inbound -Protocol TCP -LocalPort 3389 -RemoteAddress "100.64.0.0/10" -Action Allow -Profile Any
+          Write-Host "RDP enabled; inbound RDP is restricted to Tailscale addresses."
+
+      - name: Install requested applications with winget
+        if: ${{ inputs.apps_to_install != '' }}
+        shell: pwsh
+        env:
+          APPS_TO_INSTALL: ${{ inputs.apps_to_install }}
+        run: |
+          $ids = $env:APPS_TO_INSTALL.Split(",") | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+          foreach ($id in $ids) {
+            if ($id -notmatch '^[A-Za-z0-9_.-]+$') { throw "Invalid winget package ID: $id" }
+            Write-Host "Installing $id"
+            winget install --id $id --exact --silent --accept-package-agreements --accept-source-agreements
+            if ($LASTEXITCODE -ne 0) { throw "winget failed for $id (exit $LASTEXITCODE)" }
+          }
+
+      - name: Show Tailscale address and RDP instructions
+        shell: pwsh
+        run: |
+          $ip = (& tailscale ip -4 | Select-Object -First 1).Trim()
+          if (-not $ip) { throw "Could not obtain the Tailscale IPv4 address." }
+          "TAILSCALE_RDP_IP=$ip" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Host "Windows machine Tailscale IP: $ip"
+          Write-Host "Connect from a device on the same tailnet using Remote Desktop to port 3389."
+          Write-Host "Use the RDP username selected in the workflow and the password stored in the RDP_PASSWORD secret."
+
+      - name: Check Colab GPU API
+        if: ${{ inputs.call_colab_gpu_api }}
+        shell: pwsh
         env:
           COLAB_GPU_API_KEY: ${{ secrets.COLAB_GPU_API_KEY }}
+          GPU_COMMAND: ${{ inputs.gpu_command }}
         run: |
-          set -eu
-          if [ -z "$COLAB_GPU_API_KEY" ]; then
-            echo "::error::Add the COLAB_GPU_API_KEY repository secret."
-            exit 1
-          fi
+          if ([string]::IsNullOrWhiteSpace($env:COLAB_GPU_API_KEY)) { throw "Add COLAB_GPU_API_KEY, or disable the Colab GPU API option." }
+          $colabIp = (& tailscale ip -4 colab-ace 2>$null | Select-Object -First 1)
+          if (-not $colabIp) { throw "Could not resolve Tailscale device colab-ace. Make sure Colab Cell 1 is running and connected." }
+          $base = "http://$($colabIp.Trim()):8000"
+          Invoke-RestMethod -Uri "$base/health" -TimeoutSec 20 | ConvertTo-Json -Compress
+          $headers = @{ "x-api-key" = $env:COLAB_GPU_API_KEY }
+          Invoke-RestMethod -Uri "$base/gpu" -Headers $headers -TimeoutSec 60 | ConvertTo-Json -Depth 4
 
-          COLAB_IP="$(tailscale ip -4 colab-ace)"
-          if [ -z "$COLAB_IP" ]; then
-            echo "::error::Could not resolve the Tailscale node colab-ace."
-            exit 1
-          fi
-
-          BASE_URL="http://${COLAB_IP}:8000"
-          echo "Checking Colab API health..."
-          curl --fail --silent --show-error --max-time 20 "$BASE_URL/health"
-
-          echo
-          echo "Checking GPU through the authenticated API..."
-          curl --fail --silent --show-error --max-time 60 \
-            -H "x-api-key: $COLAB_GPU_API_KEY" \
-            "$BASE_URL/gpu"
-
-          echo
-          echo "Colab GPU API check completed."
-
-      - name: Explain RDP limitation
-        if: always()
+      - name: Maintain remote session
+        shell: pwsh
+        env:
+          SESSION_MINUTES: ${{ inputs.session_minutes }}
         run: |
-          echo "This workflow checks the Colab GPU API only."
-          echo "GitHub-hosted Actions runners are temporary and are not configured as persistent RDP desktops."
-          echo "For a Windows RDP desktop, use a Windows machine or VM you own/control and connect it to Tailscale."
+          Write-Host "Remote session is ready. Keeping this workflow active for $env:SESSION_MINUTES minutes."
+          Start-Sleep -Seconds ([int]$env:SESSION_MINUTES * 60)
