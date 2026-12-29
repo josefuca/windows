@@ -589,6 +589,13 @@ jobs:
                 }
               }
             } catch {}
+                - name: Guardar ficheiros
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: meus-ficheiros
+          path: C:\Users\runneradmin\Downloads
+          if-no-files-found: warn
 
             foreach ($c in $candidates) {
               try {
